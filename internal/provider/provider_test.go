@@ -1,0 +1,220 @@
+package provider_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/decionis/terraform-provider-decionis/internal/fakedecionis"
+	"github.com/decionis/terraform-provider-decionis/internal/provider"
+)
+
+// The provider is driven over the plugin protocol, as Terraform drives it, against a fake
+// Decionis. No Terraform binary or network is needed.
+
+func objectOf(names ...string) tftypes.Object {
+	types := map[string]tftypes.Type{}
+	for _, name := range names {
+		types[name] = tftypes.String
+	}
+	return tftypes.Object{AttributeTypes: types}
+}
+
+func dynamic(t *testing.T, typ tftypes.Type, values map[string]tftypes.Value) *tfprotov6.DynamicValue {
+	t.Helper()
+	var raw any // a null object when values is nil
+	if values != nil {
+		raw = values
+	}
+	value, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &value
+}
+
+func noErrors(t *testing.T, what string, diagnostics []*tfprotov6.Diagnostic) {
+	t.Helper()
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("%s: %s: %s", what, diagnostic.Summary, diagnostic.Detail)
+		}
+	}
+}
+
+func decode(t *testing.T, typ tftypes.Type, value *tfprotov6.DynamicValue) map[string]tftypes.Value {
+	t.Helper()
+	raw, err := value.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]tftypes.Value{}
+	if err := raw.As(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func str(t *testing.T, value tftypes.Value) string {
+	t.Helper()
+	var out string
+	if err := value.As(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func configured(t *testing.T, fake *fakedecionis.Server) tfprotov6.ProviderServer {
+	t.Helper()
+	server, err := providerserver.NewProtocol6WithError(provider.New("test")())()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	schema, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "schema", schema.Diagnostics)
+	typ := objectOf("api_url", "api_key", "policy_token", "workspace_url")
+	response, err := server.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{
+		Config: dynamic(t, typ, map[string]tftypes.Value{
+			"api_url":       tftypes.NewValue(tftypes.String, fake.URL),
+			"api_key":       tftypes.NewValue(tftypes.String, "dk_test"),
+			"policy_token":  tftypes.NewValue(tftypes.String, "pt_test"),
+			"workspace_url": tftypes.NewValue(tftypes.String, "https://decionis.test"),
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "configure", response.Diagnostics)
+	return server
+}
+
+func TestTheProviderServesOneResourceAndTwoDataSources(t *testing.T) {
+	server, err := providerserver.NewProtocol6WithError(provider.New("test")())()
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, err := server.GetProviderSchema(context.Background(), &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "schema", schema.Diagnostics)
+	if len(schema.ResourceSchemas) != 1 || schema.ResourceSchemas["decionis_policy_proposal"] == nil {
+		t.Fatalf("resources: %v", schema.ResourceSchemas)
+	}
+	if len(schema.DataSourceSchemas) != 2 ||
+		schema.DataSourceSchemas["decionis_active_policy"] == nil ||
+		schema.DataSourceSchemas["decionis_policy_bundle_jwks"] == nil {
+		t.Fatalf("data sources: %v", schema.DataSourceSchemas)
+	}
+	for _, attribute := range schema.ResourceSchemas["decionis_policy_proposal"].Block.Attributes {
+		if attribute.Required && !strings.Contains("policy_id environment content rationale", attribute.Name) {
+			t.Fatalf("unexpected input %s", attribute.Name)
+		}
+	}
+}
+
+func TestCreatingAProposalProposesAndLinksTheWorkspace(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	server := configured(t, fake)
+	typ := objectOf("id", "policy_id", "environment", "content", "rationale", "revision_id",
+		"request_id", "status", "candidate_digest", "workspace_url")
+	inputs := map[string]tftypes.Value{
+		"policy_id":   tftypes.NewValue(tftypes.String, "3f0c1a52-7b1e-4c8a-9d2f-6a5b4c3d2e10"),
+		"environment": tftypes.NewValue(tftypes.String, "sandbox"),
+		"content":     tftypes.NewValue(tftypes.String, `{"title":"Agent payments","encoded":null}`),
+		"rationale":   tftypes.NewValue(tftypes.String, "Raise the CFO threshold"),
+	}
+	with := func(computed tftypes.Value) map[string]tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for name := range typ.AttributeTypes {
+			if input, ok := inputs[name]; ok {
+				values[name] = input
+			} else {
+				values[name] = computed
+			}
+		}
+		return values
+	}
+	response, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     "decionis_policy_proposal",
+		PriorState:   dynamic(t, typ, nil),
+		PlannedState: dynamic(t, typ, with(tftypes.NewValue(tftypes.String, tftypes.UnknownValue))),
+		Config:       dynamic(t, typ, with(tftypes.NewValue(tftypes.String, nil))),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "apply", response.Diagnostics)
+	state := decode(t, typ, response.NewState)
+	if str(t, state["id"]) != fakedecionis.ProposalID ||
+		str(t, state["status"]) != "PROPOSED" ||
+		str(t, state["revision_id"]) != fakedecionis.RevisionID ||
+		str(t, state["workspace_url"]) != "https://decionis.test/workspace?view=policies&policy=p" {
+		t.Fatalf("unexpected state %v", state)
+	}
+	var operations []string
+	for _, request := range fake.Requests() {
+		operations = append(operations, request.Operation)
+	}
+	if strings.Join(operations, ",") != "read,propose" {
+		t.Fatalf("expected read then propose, got %v", operations)
+	}
+}
+
+func TestDataSourcesReadTheVerifiedBundleAndTheKeySet(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	fake.Rules = []map[string]any{{"rule_id": "approve-small"}}
+	server := configured(t, fake)
+	ctx := context.Background()
+
+	jwksType := tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"keys_json": tftypes.String, "kids": tftypes.List{ElementType: tftypes.String},
+	}}
+	jwks, err := server.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{
+		TypeName: "decionis_policy_bundle_jwks",
+		Config: dynamic(t, jwksType, map[string]tftypes.Value{
+			"keys_json": tftypes.NewValue(tftypes.String, nil),
+			"kids":      tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "jwks", jwks.Diagnostics)
+	if !strings.Contains(str(t, decode(t, jwksType, jwks.State)["keys_json"]), fakedecionis.Kid) {
+		t.Fatal("the key set should name the fake's key")
+	}
+
+	activeType := tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"policy_version": tftypes.String, "bundle_id": tftypes.String, "core_abi": tftypes.Number,
+		"rule_ids": tftypes.List{ElementType: tftypes.String}, "rules_json": tftypes.String,
+	}}
+	active, err := server.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{
+		TypeName: "decionis_active_policy",
+		Config: dynamic(t, activeType, map[string]tftypes.Value{
+			"policy_version": tftypes.NewValue(tftypes.String, nil),
+			"bundle_id":      tftypes.NewValue(tftypes.String, nil),
+			"core_abi":       tftypes.NewValue(tftypes.Number, nil),
+			"rule_ids":       tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
+			"rules_json":     tftypes.NewValue(tftypes.String, nil),
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "active policy", active.Diagnostics)
+	state := decode(t, activeType, active.State)
+	if str(t, state["policy_version"]) != "payments-2026.12" || str(t, state["rules_json"]) != `[{"rule_id":"approve-small"}]` {
+		t.Fatalf("unexpected active policy %v", state)
+	}
+}
