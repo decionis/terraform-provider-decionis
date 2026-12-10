@@ -14,35 +14,58 @@ import (
 
 const policyID = "3f0c1a52-7b1e-4c8a-9d2f-6a5b4c3d2e10"
 
-func TestActiveBundleIsVerifiedAgainstTheKeySet(t *testing.T) {
+func TestActivePolicyReadsTheRulesRouteOnly(t *testing.T) {
 	fake := fakedecionis.New()
 	defer fake.Close()
 	fake.Rules = []map[string]any{{"rule_id": "escalate-large"}, {"rule_id": "approve-small"}}
 
-	active, err := client.New(fake.URL+"/v1/", "dk_test", "", "test").ActiveBundle(context.Background())
+	active, err := client.New(fake.URL+"/v1/", "dk_test", "", "test").ActivePolicy(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if active.PolicyVersion != "payments-2026.12" || active.BundleID != "b1" || active.CoreABI != 3 {
-		t.Fatalf("unexpected bundle %+v", active)
+	if active.PolicyVersion != fakedecionis.PolicyVersion || active.BundleID != "b1" || active.CoreABI != 3 ||
+		active.BundleDigest != "sha256:"+strings.Repeat("ab", 32) {
+		t.Fatalf("unexpected policy %+v", active)
 	}
-	if strings.Join(active.RuleIDs, ",") != "escalate-large,approve-small" {
-		t.Fatalf("rule ids %v", active.RuleIDs)
+	if strings.Join(active.RuleIDs, ",") != "escalate-large,approve-small" ||
+		active.RulesJSON != `[{"rule_id":"escalate-large"},{"rule_id":"approve-small"}]` {
+		t.Fatalf("rules %v %s", active.RuleIDs, active.RulesJSON)
 	}
+	// One read of the rules route: nothing is signed and no issuance is recorded.
 	requests := fake.Requests()
-	if len(requests) != 2 ||
-		requests[0].Path != "/v1/edge/policy-bundles/current?abi=12" ||
-		requests[0].Authorization != "Bearer dk_test" ||
-		requests[1].Path != "/.well-known/decionis-policy-bundle-jwks.json" ||
-		requests[1].Authorization != "" {
+	if len(requests) != 1 ||
+		requests[0].Method != "GET" ||
+		requests[0].Path != "/v1/edge/policy-bundles/current/rules" ||
+		requests[0].Authorization != "Bearer dk_test" {
 		t.Fatalf("unexpected requests %+v", requests)
 	}
 }
 
-func TestActiveBundleNeedsAnAPIKey(t *testing.T) {
+func TestActivePolicyReadsANamedVersion(t *testing.T) {
 	fake := fakedecionis.New()
 	defer fake.Close()
-	if _, err := client.New(fake.URL, "", "pt_test", "test").ActiveBundle(context.Background()); err == nil {
+	c := client.New(fake.URL, "dk_test", "", "test")
+
+	if _, err := c.ActivePolicy(context.Background(), fakedecionis.PolicyVersion); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr *client.APIError
+	if _, err := c.ActivePolicy(context.Background(), "payments 2027&x=1"); !errors.As(err, &apiErr) ||
+		apiErr.Status != 404 || apiErr.Code != "POLICY_BUNDLE_NOT_FOUND" {
+		t.Fatalf("an unknown version: %v", err)
+	}
+	requests := fake.Requests()
+	if len(requests) != 2 ||
+		requests[0].Path != "/v1/edge/policy-bundles/current/rules?policy_version=payments-2026.12" ||
+		requests[1].Path != "/v1/edge/policy-bundles/current/rules?policy_version=payments+2027%26x%3D1" {
+		t.Fatalf("unexpected requests %+v", requests)
+	}
+}
+
+func TestActivePolicyNeedsAnAPIKey(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	if _, err := client.New(fake.URL, "", "pt_test", "test").ActivePolicy(context.Background(), ""); err == nil {
 		t.Fatal("expected an error without api_key")
 	}
 	if len(fake.Requests()) != 0 {
@@ -50,25 +73,18 @@ func TestActiveBundleNeedsAnAPIKey(t *testing.T) {
 	}
 }
 
-func TestVerifiedClaimsRefusesForgedAndUnknownBundles(t *testing.T) {
+func TestJWKSNeedsNoCredentials(t *testing.T) {
 	fake := fakedecionis.New()
 	defer fake.Close()
 	set, err := client.New(fake.URL, "", "", "test").JWKS(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	token := fake.SignedBundle()
-	if _, err := client.VerifiedClaims(token, set); err != nil {
-		t.Fatalf("a genuine bundle failed: %v", err)
+	if len(set.Keys) != 1 || set.Keys[0].Kid != fakedecionis.Kid || !strings.Contains(string(set.Raw), fakedecionis.Kid) {
+		t.Fatalf("unexpected key set %+v", set)
 	}
-	parts := strings.Split(token, ".")
-	forged := parts[0] + ".eyJwb2xpY3lfdmVyc2lvbiI6ImZvcmdlZCJ9." + parts[2]
-	var apiErr *client.APIError
-	if _, err := client.VerifiedClaims(forged, set); !errors.As(err, &apiErr) || apiErr.Code != "POLICY_BUNDLE_SIGNATURE_INVALID" {
-		t.Fatalf("forged bundle: %v", err)
-	}
-	if _, err := client.VerifiedClaims(token, &client.JWKS{}); !errors.As(err, &apiErr) || apiErr.Code != "POLICY_BUNDLE_KEY_UNKNOWN" {
-		t.Fatalf("unknown key: %v", err)
+	if requests := fake.Requests(); len(requests) != 1 || requests[0].Authorization != "" {
+		t.Fatalf("unexpected requests %+v", requests)
 	}
 }
 

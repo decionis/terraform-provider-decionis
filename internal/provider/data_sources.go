@@ -21,7 +21,7 @@ func configuredFrom(data any, diagnostics interface{ AddError(string, string) })
 	return configured
 }
 
-// activePolicyDataSource reads the policy Decionis enforces now, from its verified bundle.
+// activePolicyDataSource reads the policy Decionis enforces now, from the active bundle's rules.
 type activePolicyDataSource struct{ configured *Configured }
 
 type activePolicyModel struct {
@@ -40,13 +40,13 @@ func (d *activePolicyDataSource) Metadata(_ context.Context, req datasource.Meta
 
 func (d *activePolicyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "The policy Decionis enforces now, read from the current signed bundle and checked against the bundle key set. Needs api_key with policy:read; each read is recorded as an issuance.",
+		Description: "The policy Decionis enforces now: the rules of the active bundle, read from GET /v1/edge/policy-bundles/current/rules. Reading signs nothing and records no bundle issuance. Needs api_key with policy:read and the edge evaluator entitlement.",
 		Attributes: map[string]schema.Attribute{
 			"policy_version": schema.StringAttribute{Computed: true, Description: "The active policy version."},
-			"bundle_id":      schema.StringAttribute{Computed: true, Description: "The signed bundle's id."},
+			"bundle_id":      schema.StringAttribute{Computed: true, Description: "The active bundle's id."},
 			"core_abi":       schema.Int64Attribute{Computed: true, Description: "The oldest edge module ABI that reads the bundle."},
 			"rule_ids":       schema.ListAttribute{Computed: true, ElementType: types.StringType, Description: "The rule ids, in bundle order."},
-			"rules_json":     schema.StringAttribute{Computed: true, Description: "The bundle's rules as JSON."},
+			"rules_json":     schema.StringAttribute{Computed: true, Description: "The active bundle's rules as JSON."},
 		},
 	}
 }
@@ -56,7 +56,7 @@ func (d *activePolicyDataSource) Configure(_ context.Context, req datasource.Con
 }
 
 func (d *activePolicyDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	active, err := d.configured.Client.ActiveBundle(ctx)
+	active, err := d.configured.Client.ActivePolicy(ctx, "")
 	if err != nil {
 		resp.Diagnostics.AddError("Could not read the active policy", err.Error())
 		return

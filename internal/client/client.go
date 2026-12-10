@@ -1,5 +1,5 @@
-// Package client calls the two public Decionis doors the provider uses: the signed policy bundle
-// (with its JWKS) and the policy worktools. The worktools are reached through Read and Propose
+// Package client calls the public Decionis doors the provider uses: the active bundle's rules,
+// the bundle key set and the policy worktools. The worktools are reached through Read and Propose
 // only. Nothing here can accept, approve, publish or activate a policy: a person does that in
 // the Decionis workspace.
 package client
@@ -7,15 +7,14 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -24,11 +23,9 @@ const (
 	DefaultAPIURL       = "https://api.decionis.com"
 	DefaultWorkspaceURL = "https://decionis.com"
 	WorktoolsPath       = "/v1/public/policy-worktools/call"
-	CurrentBundlePath   = "/v1/edge/policy-bundles/current"
+	CurrentRulesPath    = "/v1/edge/policy-bundles/current/rules"
 	BundleJWKSPath      = "/.well-known/decionis-policy-bundle-jwks.json"
-	// The newest edge module ABI: the issuer signs the oldest format the rules need.
-	bundleABI    = 12
-	maxBodyBytes = 4 << 20
+	maxBodyBytes        = 4 << 20
 )
 
 // APIError is a non-2xx answer from Decionis.
@@ -88,53 +85,44 @@ func (c *Client) JWKS(ctx context.Context) (*JWKS, error) {
 	return &set, nil
 }
 
-// ActiveBundle is the policy Decionis enforces now, from its verified signed bundle.
-type ActiveBundle struct {
+// ActivePolicy is the policy Decionis enforces now: the rules of its active bundle.
+type ActivePolicy struct {
 	PolicyVersion string
 	BundleID      string
+	BundleDigest  string
 	CoreABI       int64
 	RuleIDs       []string
 	RulesJSON     string
 }
 
-// ActiveBundle reads the current signed bundle with the organization API key (policy:read) and
-// checks its signature against the published key set. Decionis records the read as an issuance.
-func (c *Client) ActiveBundle(ctx context.Context) (*ActiveBundle, error) {
+// ActivePolicy reads the rules of the active bundle with the organization API key (policy:read).
+// The rules route signs nothing and records no issuance, so reading is not an issuance. An empty
+// policyVersion reads the bundle the signed route would issue now; otherwise that exact version,
+// which must be active and approved.
+func (c *Client) ActivePolicy(ctx context.Context, policyVersion string) (*ActivePolicy, error) {
 	if c.apiKey == "" {
 		return nil, errors.New("reading the active policy needs api_key (an organization API key with policy:read)")
 	}
-	raw, err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s?abi=%d", CurrentBundlePath, bundleABI), c.apiKey, nil)
-	if err != nil {
-		return nil, err
+	path := CurrentRulesPath
+	if policyVersion != "" {
+		path += "?" + url.Values{"policy_version": {policyVersion}}.Encode()
 	}
-	var issued struct {
-		SignedBundle string `json:"signed_bundle"`
-	}
-	if err := json.Unmarshal(raw, &issued); err != nil || issued.SignedBundle == "" {
-		return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_UNREADABLE"}
-	}
-	set, err := c.JWKS(ctx)
-	if err != nil {
-		return nil, err
-	}
-	claims, err := VerifiedClaims(issued.SignedBundle, set)
+	raw, err := c.do(ctx, http.MethodGet, path, c.apiKey, nil)
 	if err != nil {
 		return nil, err
 	}
 	var body struct {
-		PolicyVersion string `json:"policy_version"`
-		BundleID      string `json:"bundle_id"`
-		CoreABI       int64  `json:"core_abi"`
-		Bundle        struct {
-			BundleID string            `json:"bundle_id"`
-			Rules    []json.RawMessage `json:"rules"`
-		} `json:"bundle"`
+		PolicyVersion string            `json:"policy_version"`
+		BundleID      string            `json:"bundle_id"`
+		BundleDigest  string            `json:"bundle_digest"`
+		CoreABI       int64             `json:"core_abi"`
+		Rules         []json.RawMessage `json:"rules"`
 	}
-	if err := json.Unmarshal(claims, &body); err != nil {
-		return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_UNREADABLE"}
+	if err := json.Unmarshal(raw, &body); err != nil || body.BundleID == "" || body.PolicyVersion == "" {
+		return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_RULES_UNREADABLE"}
 	}
-	ids := make([]string, 0, len(body.Bundle.Rules))
-	for _, rule := range body.Bundle.Rules {
+	ids := make([]string, 0, len(body.Rules))
+	for _, rule := range body.Rules {
 		var named struct {
 			RuleID string `json:"rule_id"`
 		}
@@ -142,57 +130,19 @@ func (c *Client) ActiveBundle(ctx context.Context) (*ActiveBundle, error) {
 			ids = append(ids, named.RuleID)
 		}
 	}
-	rules := body.Bundle.Rules
+	rules := body.Rules
 	if rules == nil {
 		rules = []json.RawMessage{}
 	}
 	rulesJSON, _ := json.Marshal(rules)
-	bundleID := body.Bundle.BundleID
-	if bundleID == "" {
-		bundleID = body.BundleID
-	}
-	return &ActiveBundle{
+	return &ActivePolicy{
 		PolicyVersion: body.PolicyVersion,
-		BundleID:      bundleID,
+		BundleID:      body.BundleID,
+		BundleDigest:  body.BundleDigest,
 		CoreABI:       body.CoreABI,
 		RuleIDs:       ids,
 		RulesJSON:     string(rulesJSON),
 	}, nil
-}
-
-// VerifiedClaims answers the claims of an EdDSA compact JWS that a key in set verifies.
-func VerifiedClaims(token string, set *JWKS) (json.RawMessage, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_MALFORMED"}
-	}
-	headerBytes, err1 := base64.RawURLEncoding.DecodeString(parts[0])
-	payload, err2 := base64.RawURLEncoding.DecodeString(parts[1])
-	signature, err3 := base64.RawURLEncoding.DecodeString(parts[2])
-	if err1 != nil || err2 != nil || err3 != nil {
-		return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_MALFORMED"}
-	}
-	var header struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
-	}
-	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "EdDSA" {
-		return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_MALFORMED"}
-	}
-	for _, key := range set.Keys {
-		if key.Kid != header.Kid || key.Kty != "OKP" || key.Crv != "Ed25519" {
-			continue
-		}
-		public, err := base64.RawURLEncoding.DecodeString(key.X)
-		if err != nil || len(public) != ed25519.PublicKeySize {
-			break
-		}
-		if !ed25519.Verify(public, []byte(parts[0]+"."+parts[1]), signature) {
-			return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_SIGNATURE_INVALID"}
-		}
-		return payload, nil
-	}
-	return nil, &APIError{Status: 502, Code: "POLICY_BUNDLE_KEY_UNKNOWN"}
 }
 
 // Target names one workspace policy.

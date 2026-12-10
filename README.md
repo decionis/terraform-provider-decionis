@@ -10,17 +10,20 @@ Build the provider from this repository and use the local installation instructi
 
 ## What it provides
 
-| Name                          | Kind        | Calls                                                                             | Credential                                                             |
-| ----------------------------- | ----------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `decionis_policy_proposal`    | resource    | `POST /v1/public/policy-worktools/call`: `read`, then `propose`                   | `policy_token`: `policy:authoring:read` and `policy:authoring:propose` |
-| `decionis_active_policy`      | data source | `GET /v1/edge/policy-bundles/current?abi=12`, verified against the bundle key set | `api_key`: `policy:read`                                               |
-| `decionis_policy_bundle_jwks` | data source | `GET /.well-known/decionis-policy-bundle-jwks.json`                               | none                                                                   |
+| Name                          | Kind        | Calls                                                           | Credential                                                             |
+| ----------------------------- | ----------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `decionis_policy_proposal`    | resource    | `POST /v1/public/policy-worktools/call`: `read`, then `propose` | `policy_token`: `policy:authoring:read` and `policy:authoring:propose` |
+| `decionis_active_policy`      | data source | `GET /v1/edge/policy-bundles/current/rules`                     | `api_key`: `policy:read`, and the edge evaluator entitlement           |
+| `decionis_policy_bundle_jwks` | data source | `GET /.well-known/decionis-policy-bundle-jwks.json`             | none                                                                   |
 
 - **Proposals.** Any change to a proposal's inputs replaces it, which means a new proposal.
   `terraform destroy` stops tracking a proposal, but the proposal stays in Decionis. Reject it in
   the workspace if it should not go ahead. A retried apply sends the same request id, so Decionis
   records one proposal.
-- **The active policy.** Each read is recorded as a bundle issuance in the workspace's audit trail.
+- **The active policy.** The data source reads the rules of the bundle Decionis would issue now.
+  The rules route signs nothing and records no bundle issuance, so a `terraform plan` leaves no
+  trace in the issuance record. Its answer cannot be loaded by an edge module: data planes fetch
+  the signed bundle themselves and verify it with `decionis_policy_bundle_jwks`.
 
 ## Configure
 

@@ -170,7 +170,7 @@ func TestCreatingAProposalProposesAndLinksTheWorkspace(t *testing.T) {
 	}
 }
 
-func TestDataSourcesReadTheVerifiedBundleAndTheKeySet(t *testing.T) {
+func TestDataSourcesReadTheActiveRulesAndTheKeySet(t *testing.T) {
 	fake := fakedecionis.New()
 	defer fake.Close()
 	fake.Rules = []map[string]any{{"rule_id": "approve-small"}}
@@ -214,7 +214,15 @@ func TestDataSourcesReadTheVerifiedBundleAndTheKeySet(t *testing.T) {
 	}
 	noErrors(t, "active policy", active.Diagnostics)
 	state := decode(t, activeType, active.State)
-	if str(t, state["policy_version"]) != "payments-2026.12" || str(t, state["rules_json"]) != `[{"rule_id":"approve-small"}]` {
+	if str(t, state["policy_version"]) != fakedecionis.PolicyVersion || str(t, state["rules_json"]) != `[{"rule_id":"approve-small"}]` {
 		t.Fatalf("unexpected active policy %v", state)
+	}
+	// The data source reads the rules route; it never asks for a signed bundle, so no issuance.
+	var paths []string
+	for _, request := range fake.Requests() {
+		paths = append(paths, request.Path)
+	}
+	if strings.Join(paths, ",") != "/.well-known/decionis-policy-bundle-jwks.json,/v1/edge/policy-bundles/current/rules" {
+		t.Fatalf("unexpected requests %v", paths)
 	}
 }
