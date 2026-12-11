@@ -1,64 +1,100 @@
 # Terraform provider for Decionis
 
-Read the policy Decionis enforces, and open policy proposals from Terraform.
+[Decionis](https://decionis.com) decides whether an agent's or a workflow's action may run, against
+the policy a workspace publishes. This provider brings that policy into Terraform:
 
-Creating a `decionis_policy_proposal` opens a proposal. It changes nothing: a person accepts or
-rejects it in the Decionis workspace. The provider cannot accept, approve, publish or activate a
-policy, and a test (`internal/provider/propose_only_test.go`) checks that it never gains a way to.
+- **`decionis_active_policy`** (data source) reads the rules Decionis enforces now.
+- **`decionis_policy_bundle_jwks`** (data source) reads the public key set policy bundles are
+  signed with, for data planes that verify bundles offline.
+- **`decionis_policy_proposal`** (resource) opens a proposal to change a workspace policy.
 
-Build the provider from this repository and use the local installation instructions below.
+The provider is propose-only. A person accepts or rejects each proposal in the Decionis workspace;
+the provider can never accept, approve, publish or activate a policy, and a test
+(`internal/provider/propose_only_test.go`) fails the build if it ever gains a way to.
 
-## What it provides
+Documentation: [registry.terraform.io/providers/decionis/decionis](https://registry.terraform.io/providers/decionis/decionis/latest/docs),
+with a [getting started](https://registry.terraform.io/providers/decionis/decionis/latest/docs/guides/getting-started)
+guide and the [propose-only workflow](https://registry.terraform.io/providers/decionis/decionis/latest/docs/guides/propose-only-workflow).
+Decionis itself is documented at [docs.decionis.com](https://docs.decionis.com).
 
-| Name                          | Kind        | Calls                                                           | Credential                                                             |
-| ----------------------------- | ----------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `decionis_policy_proposal`    | resource    | `POST /v1/public/policy-worktools/call`: `read`, then `propose` | `policy_token`: `policy:authoring:read` and `policy:authoring:propose` |
-| `decionis_active_policy`      | data source | `GET /v1/edge/policy-bundles/current/rules`                     | `api_key`: `policy:read`, and the edge evaluator entitlement           |
-| `decionis_policy_bundle_jwks` | data source | `GET /.well-known/decionis-policy-bundle-jwks.json`             | none                                                                   |
-
-- **Proposals.** Any change to a proposal's inputs replaces it, which means a new proposal.
-  `terraform destroy` stops tracking a proposal, but the proposal stays in Decionis. Reject it in
-  the workspace if it should not go ahead. A retried apply sends the same request id, so Decionis
-  records one proposal.
-- **The active policy.** The data source reads the rules of the bundle Decionis would issue now.
-  The rules route signs nothing and records no bundle issuance, so a `terraform plan` leaves no
-  trace in the issuance record. Its answer cannot be loaded by an edge module: data planes fetch
-  the signed bundle themselves and verify it with `decionis_policy_bundle_jwks`.
-
-## Configure
+## Install
 
 ```hcl
-provider "decionis" {
-  # All optional. Each defaults to its environment variable.
-  api_url       = "https://api.decionis.com"   # DECIONIS_API_URL
-  api_key       = var.decionis_api_key         # DECIONIS_API_KEY
-  policy_token  = var.decionis_policy_token    # DECIONIS_POLICY_TOKEN
-  workspace_url = "https://decionis.com"
+terraform {
+  required_providers {
+    decionis = {
+      source  = "decionis/decionis"
+      version = "~> 0.2"
+    }
+  }
 }
 ```
 
-See [examples/main.tf](examples/main.tf). A delegated policy token lasts one hour, so mint it just
-before `terraform apply`.
+## Example
+
+```hcl
+# Credentials come from the environment:
+#   DECIONIS_API_KEY       organization API key with policy:read
+#   DECIONIS_POLICY_TOKEN  delegated policy token with policy:authoring:read and policy:authoring:propose
+provider "decionis" {}
+
+locals {
+  policy = yamldecode(file("${path.module}/policy.yaml"))
+}
+
+# What Decionis enforces now.
+data "decionis_active_policy" "current" {}
+
+# Opens a proposal. A person accepts or rejects it in the Decionis workspace.
+resource "decionis_policy_proposal" "payments" {
+  policy_id   = local.policy.policy.id
+  environment = local.policy.policy.environment
+  content     = jsonencode(local.policy.content)
+  rationale   = local.policy.rationale
+}
+
+output "review_at" {
+  value = decionis_policy_proposal.payments.workspace_url
+}
+```
+
+The complete example, with its `policy.yaml`, is in [examples/complete](examples/complete). Never
+commit a credential.
 
 ## Build and test
 
+You need Go (the version in `go.mod`). Generating the docs also needs Terraform on `PATH`.
+
 ```sh
+go build -o terraform-provider-decionis
 go vet ./...
 go test ./...
-go build -o terraform-provider-decionis
 ```
 
-The tests use the plugin protocol against a fake Decionis (`internal/fakedecionis`). They do not
-need Terraform or the network.
+The tests drive the provider over the plugin protocol against a fake Decionis
+(`internal/fakedecionis`). They need neither Terraform nor the network.
 
 To try a local build, add this to `~/.terraformrc`:
 
 ```hcl
 provider_installation {
-  dev_overrides { "decionis/decionis" = "/path/to/providers/terraform" }
+  dev_overrides { "decionis/decionis" = "/path/to/terraform-provider-decionis" }
   direct {}
 }
 ```
+
+### Documentation
+
+`docs/` is the Terraform Registry documentation. It is generated: edit the schema descriptions in
+`internal/provider`, the templates in `templates/` and the examples in `examples/`, then run
+
+```sh
+go generate ./...
+```
+
+That formats `examples/` and runs [`tfplugindocs`](https://github.com/hashicorp/terraform-plugin-docs),
+pinned in `tools/go.mod`. Commit the result: CI fails when `docs/` is out of date. The Registry
+shows the docs of each released version, so a docs change reaches it with the next release.
 
 ## Releasing
 
@@ -66,13 +102,13 @@ The source lives in `decionis/Decionis` under `providers/terraform`. The Terrafo
 the public mirror [`decionis/terraform-provider-decionis`](https://github.com/decionis/terraform-provider-decionis),
 which no one edits directly:
 
-- A push to `master` that changes `providers/terraform` syncs the mirror's `main`
-  (`.github/workflows/terraform-provider-mirror.yml` in `decionis/Decionis`). The mirror's
+- A push to `master` that changes `providers/terraform` syncs the whole directory to the mirror's
+  `main` (`.github/workflows/terraform-provider-mirror.yml` in `decionis/Decionis`). The mirror's
   `.decionis-source` names the commit and tree it came from. If the mirror was changed directly,
   the sync fails rather than overwrite it.
 - A tag `terraform-provider/vX.Y.Z` on a `master` commit syncs that commit and tags the mirror
   `vX.Y.Z`. The tag starts `.github/workflows/release.yml` in the mirror. GoReleaser
-  (`.goreleaser.yml`) builds a zip per OS and architecture and writes the `SHA256SUMS`, signs them
+  (`.goreleaser.yml`) builds a zip per OS and architecture, writes the `SHA256SUMS`, signs them
   with the release GPG key, adds the manifest (`terraform-registry-manifest.json`, plugin protocol
   6.0) and publishes a GitHub release. The Registry picks it up from there.
 

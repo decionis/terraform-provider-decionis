@@ -43,26 +43,46 @@ func (r *policyProposalResource) Metadata(_ context.Context, req resource.Metada
 func (r *policyProposalResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	kept := []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
+	argument := func(markdown string) schema.StringAttribute {
+		return schema.StringAttribute{Required: true, Description: plain(markdown), MarkdownDescription: markdown, PlanModifiers: replace}
+	}
+	recorded := func(markdown string) schema.StringAttribute {
+		return schema.StringAttribute{Computed: true, Description: plain(markdown), MarkdownDescription: markdown, PlanModifiers: kept}
+	}
 	resp.Schema = schema.Schema{
-		Description: "A proposal to change a workspace policy. Creating it proposes; a person accepts or rejects it in the Decionis workspace. It can never accept, approve, publish or activate a policy.",
+		Description:         plain(policyProposalDescription),
+		MarkdownDescription: policyProposalDescription,
 		Attributes: map[string]schema.Attribute{
-			"id":          schema.StringAttribute{Computed: true, Description: "The proposal id.", PlanModifiers: kept},
-			"policy_id":   schema.StringAttribute{Required: true, Description: "The workspace policy.", PlanModifiers: replace},
-			"environment": schema.StringAttribute{Required: true, Description: "sandbox or production.", PlanModifiers: replace},
-			"content": schema.StringAttribute{
-				Required:      true,
-				Description:   "The candidate PolicyContent as JSON, for example jsonencode(yamldecode(file(\"policy.yaml\")).content).",
-				PlanModifiers: replace,
-			},
-			"rationale":        schema.StringAttribute{Required: true, Description: "Why the change is proposed.", PlanModifiers: replace},
-			"revision_id":      schema.StringAttribute{Computed: true, Description: "The revision the proposal was made against.", PlanModifiers: kept},
-			"request_id":       schema.StringAttribute{Computed: true, Description: "The idempotency id the proposal was sent with.", PlanModifiers: kept},
-			"status":           schema.StringAttribute{Computed: true, Description: "The status when proposed.", PlanModifiers: kept},
-			"candidate_digest": schema.StringAttribute{Computed: true, Description: "The digest Decionis recorded for the candidate.", PlanModifiers: kept},
-			"workspace_url":    schema.StringAttribute{Computed: true, Description: "Where a person reviews and accepts the proposal.", PlanModifiers: kept},
+			"id":          recorded("The proposal id Decionis assigned."),
+			"policy_id":   argument("The id of the workspace policy to propose a change to. The policy must be in the `DRAFT` state. Changing it forces a new proposal."),
+			"environment": argument("The policy's environment: `sandbox` or `production`. Decionis rejects any other value. Changing it forces a new proposal."),
+			"content": argument("The full candidate `PolicyContent` document as JSON, for example `jsonencode(yamldecode(file(\"policy.yaml\")).content)`. " +
+				"The provider checks that it is JSON when it creates the proposal, and Decionis validates it as it validates any proposal. " +
+				"Changing it forces a new proposal, even when only the formatting changes, so build it with `jsonencode()`."),
+			"rationale":        argument("Why the change is proposed, 1 to 2000 characters. Reviewers see it in the workspace. Changing it forces a new proposal, even when nothing else changed."),
+			"revision_id":      recorded("The policy revision the proposal was made against: the policy's current revision when the proposal was created."),
+			"request_id":       recorded("The idempotency id the proposal was sent with. It is derived from `policy_id`, `environment`, `revision_id`, the candidate `content` and the trimmed `rationale`, so a retried apply records one proposal. It is set when the proposal is created and never recomputed."),
+			"status":           recorded("The proposal's status when it was created, usually `PROPOSED`. The provider does not refresh it: an acceptance or rejection in the workspace does not show here."),
+			"candidate_digest": recorded("The digest Decionis recorded for the candidate content."),
+			"workspace_url":    recorded("Where a person reviews the proposal and accepts or rejects it: the provider `workspace_url` joined with the path Decionis returned."),
 		},
 	}
 }
+
+const policyProposalDescription = "A proposal to change a workspace policy. Creating it reads the policy's current revision " +
+	"(`policy:authoring:read`) and proposes `content` against it (`policy:authoring:propose`), through " +
+	"`POST /v1/public/policy-worktools/call`. A person accepts or rejects the proposal in the Decionis workspace. " +
+	"The resource can never accept, approve, publish or activate a policy.\n\n" +
+	"Needs the provider `policy_token`. Decionis accepts proposals only for a policy in the `DRAFT` state, against its current revision; " +
+	"otherwise it answers `409 POLICY_PROPOSAL_STALE`.\n\n" +
+	"- **Changes.** Every argument forces a new proposal. The resource is never updated in place.\n" +
+	"- **Refresh.** The provider does not read the proposal back. Its attributes describe the proposal as it was created.\n" +
+	"- **Destroy.** `terraform destroy`, or a replacement, removes the proposal from Terraform state only. " +
+	"The proposal stays in Decionis; reject it in the workspace if it should not go ahead.\n" +
+	"- **Retries.** The request id is derived from every input of the request: the policy and its environment, the base revision, " +
+	"the candidate and the rationale. Decionis replays a repeated request, so applying the same inputs against the same revision again " +
+	"returns the same proposal. Any changed input, the rationale included, is a new proposal.\n" +
+	"- **Import.** Not supported."
 
 func (r *policyProposalResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {

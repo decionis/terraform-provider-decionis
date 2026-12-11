@@ -1,0 +1,60 @@
+---
+page_title: "Provider: Decionis"
+description: |-
+  Read the policy Decionis enforces and open policy proposals from Terraform. A person accepts or rejects each proposal in the Decionis workspace.
+---
+
+# Decionis Provider
+
+[Decionis](https://decionis.com) decides whether an agent's or a workflow's action may run, against
+the policy a workspace publishes, and keeps signed evidence of each decision. The Decionis provider
+brings that policy into Terraform:
+
+- **Read what Decionis enforces now** with [`decionis_active_policy`](/providers/decionis/decionis/latest/docs/data-sources/active_policy):
+  the rules of the active policy bundle, to inspect them, or to warn in a plan with a `check`
+  block when a rule you rely on is missing.
+- **Verify signed bundles** with [`decionis_policy_bundle_jwks`](/providers/decionis/decionis/latest/docs/data-sources/policy_bundle_jwks):
+  the public key set data planes pin when they verify policy bundles offline.
+- **Propose policy as code** with [`decionis_policy_proposal`](/providers/decionis/decionis/latest/docs/resources/policy_proposal): keep a
+  policy in your repository and open a proposal for it on `terraform apply`.
+
+!> The provider can never accept, approve, publish or activate a policy. A proposal changes nothing
+until a person accepts it in the Decionis workspace. See the
+[propose-only workflow](/providers/decionis/decionis/latest/docs/guides/propose-only-workflow).
+
+Learn more in the [Decionis docs](https://docs.decionis.com): the
+[quickstart](https://docs.decionis.com/quickstart), [authentication](https://docs.decionis.com/auth),
+the [policy spec](https://docs.decionis.com/policy-spec) and
+[edge enforcement](https://docs.decionis.com/edge-enforcement). New to the provider? Start with
+[Getting started](/providers/decionis/decionis/latest/docs/guides/getting-started).
+
+## Example Usage
+
+{{ tffile "examples/provider/provider.tf" }}
+
+## Authentication
+
+The provider uses two credentials, one for each kind of call. Each is optional: configure only
+the one the resources and data sources you use need.
+
+| Credential | Argument | Environment variable | Scopes | Used by |
+| --- | --- | --- | --- | --- |
+| Organization API key | `api_key` | `DECIONIS_API_KEY` | `policy:read` | `decionis_active_policy` |
+| Delegated policy token, or a policy CI key | `policy_token` | `DECIONIS_POLICY_TOKEN` | `policy:authoring:read`, `policy:authoring:propose` | `decionis_policy_proposal` |
+| None | | | | `decionis_policy_bundle_jwks` |
+
+An argument that is unset or empty falls back to its environment variable. `api_url` falls back to
+`DECIONIS_API_URL`, then `https://api.decionis.com`. `workspace_url` has no environment variable.
+
+`decionis_active_policy` also needs the organization to be licensed for the edge evaluator.
+Otherwise Decionis answers `403 EDGE_EVALUATOR_NOT_ENTITLED`.
+
+~> A delegated policy token lasts one hour. Mint it just before `terraform apply`.
+
+!> Keep credentials in the environment or in your CI secret store. Never commit them, and never
+write them as literals in configuration: Terraform redacts sensitive arguments in plan output, but
+values written in configuration stay in your files and saved plans.
+
+## Argument Reference
+
+{{ index (split .SchemaMarkdown "## Schema\n\n") 1 | trimspace }}

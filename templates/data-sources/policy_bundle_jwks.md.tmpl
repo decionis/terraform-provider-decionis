@@ -1,0 +1,24 @@
+---
+page_title: "{{ .Name }} {{ .Type }} - {{ .RenderedProviderName }}"
+subcategory: ""
+description: |-
+  Reads the public key set Decionis signs policy bundles with. Needs no credentials.
+---
+
+# {{ .Name }} ({{ .Type }})
+
+{{ .Description | trimspace }}
+
+## Example Usage
+
+{{ tffile "examples/data-sources/decionis_policy_bundle_jwks/data-source.tf" }}
+
+{{ $parts := split .SchemaMarkdown "### Read-Only" }}{{ $arguments := index (split (index $parts 0) "## Schema\n\n") 1 | trimspace }}## Argument Reference
+
+{{ if $arguments }}{{ $arguments }}{{ else }}This data source takes no arguments.{{ end }}
+
+## Attribute Reference
+
+In addition to any arguments above, these attributes are exported:
+
+{{ index $parts 1 | trimspace }}

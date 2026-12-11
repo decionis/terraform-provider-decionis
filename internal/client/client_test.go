@@ -120,16 +120,50 @@ func TestProposeReadsThenProposesAndNothingElse(t *testing.T) {
 	}
 }
 
-func TestRequestIDFollowsTheCandidateAndTheBase(t *testing.T) {
+func TestRequestIDFollowsEveryInputOfTheRequest(t *testing.T) {
 	uuid := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-	base := client.RequestID(policyID, "r1", map[string]any{"title": "a"})
+	sandbox := client.Target{Environment: "sandbox", PolicyID: policyID}
+	candidate := map[string]any{"title": "a"}
+	base := client.RequestID(sandbox, "r1", candidate, "Raise the CFO threshold")
 	if !uuid.MatchString(base) {
 		t.Fatalf("not a UUID: %s", base)
 	}
-	if client.RequestID(policyID, "r1", map[string]any{"title": "a"}) != base ||
-		client.RequestID(policyID, "r1", map[string]any{"title": "b"}) == base ||
-		client.RequestID(policyID, "r2", map[string]any{"title": "a"}) == base {
-		t.Fatal("the request id must follow the candidate and the base revision")
+	if client.RequestID(sandbox, "r1", map[string]any{"title": "a"}, "Raise the CFO threshold") != base ||
+		client.RequestID(sandbox, "r1", candidate, "  Raise the CFO threshold\n") != base {
+		t.Fatal("the same request must keep its request id")
+	}
+	for what, other := range map[string]string{
+		"candidate":   client.RequestID(sandbox, "r1", map[string]any{"title": "b"}, "Raise the CFO threshold"),
+		"base":        client.RequestID(sandbox, "r2", candidate, "Raise the CFO threshold"),
+		"rationale":   client.RequestID(sandbox, "r1", candidate, "Lower the CFO threshold"),
+		"environment": client.RequestID(client.Target{Environment: "production", PolicyID: policyID}, "r1", candidate, "Raise the CFO threshold"),
+		"policy":      client.RequestID(client.Target{Environment: "sandbox", PolicyID: "another-policy"}, "r1", candidate, "Raise the CFO threshold"),
+	} {
+		if other == base {
+			t.Errorf("a changed %s must change the request id", what)
+		}
+	}
+}
+
+// Decionis refuses a reused request id with a different request. A changed rationale alone is a
+// new request, so it is a new proposal rather than a conflict.
+func TestARationaleOnlyChangeIsANewRequest(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	c := client.New(fake.URL, "", "pt_test", "test")
+	candidate := json.RawMessage(`{"title":"Agent payments","encoded":null}`)
+	target := client.Target{Environment: "sandbox", PolicyID: policyID}
+
+	first, err := c.Propose(context.Background(), target, candidate, "Raise the CFO threshold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := c.Propose(context.Background(), target, candidate, "Raise the CFO threshold for treasury")
+	if err != nil {
+		t.Fatalf("a rationale-only change must not conflict: %v", err)
+	}
+	if second.RequestID == first.RequestID || second.ID == first.ID {
+		t.Fatalf("expected a new request and proposal, got %+v and %+v", first, second)
 	}
 }
 

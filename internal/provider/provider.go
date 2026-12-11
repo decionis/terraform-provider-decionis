@@ -43,29 +43,49 @@ func (p *decionisProvider) Metadata(_ context.Context, _ provider.MetadataReques
 
 func (p *decionisProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Read the policy Decionis enforces and open policy proposals. A person accepts proposals in the Decionis workspace.",
+		Description:         plain(providerDescription),
+		MarkdownDescription: providerDescription,
 		Attributes: map[string]schema.Attribute{
 			"api_url": schema.StringAttribute{
-				Optional:    true,
-				Description: "Decionis API origin. Defaults to DECIONIS_API_URL, then " + client.DefaultAPIURL + ".",
+				Optional:            true,
+				Description:         plain(apiURLDescription),
+				MarkdownDescription: apiURLDescription,
 			},
 			"api_key": schema.StringAttribute{
-				Optional:    true,
-				Sensitive:   true,
-				Description: "Organization API key with policy:read, for decionis_active_policy. Defaults to DECIONIS_API_KEY.",
+				Optional:            true,
+				Sensitive:           true,
+				Description:         plain(apiKeyDescription),
+				MarkdownDescription: apiKeyDescription,
 			},
 			"policy_token": schema.StringAttribute{
-				Optional:    true,
-				Sensitive:   true,
-				Description: "Delegated policy token with policy:authoring:read and policy:authoring:propose, for decionis_policy_proposal. Defaults to DECIONIS_POLICY_TOKEN.",
+				Optional:            true,
+				Sensitive:           true,
+				Description:         plain(policyTokenDescription),
+				MarkdownDescription: policyTokenDescription,
 			},
 			"workspace_url": schema.StringAttribute{
-				Optional:    true,
-				Description: "Decionis workspace origin, for proposal links. Defaults to " + client.DefaultWorkspaceURL + ".",
+				Optional:            true,
+				Description:         plain(workspaceURLDescription),
+				MarkdownDescription: workspaceURLDescription,
 			},
 		},
 	}
 }
+
+const (
+	providerDescription = "Reads the policy Decionis enforces and opens policy proposals. " +
+		"A person accepts or rejects each proposal in the Decionis workspace: the provider can never accept, approve, publish or activate a policy. " +
+		"Every argument is optional. An unset or empty argument falls back to its environment variable, then to its default."
+	apiURLDescription = "Decionis API origin. A trailing `/` or `/v1` is ignored. " +
+		"Defaults to the `DECIONIS_API_URL` environment variable, then `" + client.DefaultAPIURL + "`."
+	apiKeyDescription = "Organization API key with the `policy:read` scope. Only `decionis_active_policy` uses it, and the organization also needs the edge evaluator entitlement. " +
+		"Defaults to the `DECIONIS_API_KEY` environment variable. Sensitive: Terraform redacts it in plan output. A value written in configuration or passed as a variable is kept in your files and saved plans, so prefer the environment variable."
+	policyTokenDescription = "Delegated policy token with the `policy:authoring:read` and `policy:authoring:propose` scopes, or a policy CI key. Only `decionis_policy_proposal` uses it. " +
+		"A delegated policy token lasts one hour, so mint it just before `terraform apply`. " +
+		"Defaults to the `DECIONIS_POLICY_TOKEN` environment variable. Sensitive: Terraform redacts it in plan output. Prefer the environment variable to a value in configuration."
+	workspaceURLDescription = "Decionis workspace origin the provider builds proposal review links from. " +
+		"Defaults to `" + client.DefaultWorkspaceURL + "`. Unlike the other arguments, it has no environment variable."
+)
 
 func (p *decionisProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var config providerModel

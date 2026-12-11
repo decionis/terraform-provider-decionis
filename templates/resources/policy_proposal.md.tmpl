@@ -1,0 +1,29 @@
+---
+page_title: "{{ .Name }} {{ .Type }} - {{ .RenderedProviderName }}"
+subcategory: ""
+description: |-
+  Opens a proposal to change a Decionis workspace policy. A person accepts or rejects it in the Decionis workspace; Terraform can never accept, approve, publish or activate a policy.
+---
+
+# {{ .Name }} ({{ .Type }})
+
+{{ .Description | trimspace }}
+
+## Example Usage
+
+{{ tffile "examples/resources/decionis_policy_proposal/resource.tf" }}
+
+{{ $parts := split .SchemaMarkdown "### Read-Only" }}{{ $arguments := index (split (index $parts 0) "## Schema\n\n") 1 | trimspace }}## Argument Reference
+
+{{ if $arguments }}{{ $arguments }}{{ else }}This data source takes no arguments.{{ end }}
+
+## Attribute Reference
+
+In addition to any arguments above, these attributes are exported:
+
+{{ index $parts 1 | trimspace }}
+
+## Import
+
+Import is not supported. A proposal is a record in Decionis: open a new one with this resource, and
+review existing ones in the Decionis workspace.

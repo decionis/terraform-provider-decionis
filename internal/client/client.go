@@ -199,8 +199,8 @@ type Proposal struct {
 }
 
 // Propose submits candidate (a PolicyContent document) against the policy's current revision
-// (policy:authoring:propose). A retry with the same candidate and base reuses the request id,
-// so Decionis records one proposal.
+// (policy:authoring:propose). A retry of the same request (candidate, rationale and base) reuses
+// the request id, so Decionis records one proposal.
 func (c *Client) Propose(ctx context.Context, target Target, candidate json.RawMessage, rationale string) (*Proposal, error) {
 	current, err := c.Read(ctx, target)
 	if err != nil {
@@ -210,7 +210,7 @@ func (c *Client) Propose(ctx context.Context, target Target, candidate json.RawM
 	if err := json.Unmarshal(candidate, &content); err != nil {
 		return nil, fmt.Errorf("the candidate is not JSON: %w", err)
 	}
-	requestID := RequestID(target.PolicyID, current.RevisionID, content)
+	requestID := RequestID(target, current.RevisionID, content, rationale)
 	data, err := c.worktool(ctx, operationPropose, map[string]any{
 		"environment":      target.Environment,
 		"purpose":          "policy-authoring",
@@ -255,11 +255,21 @@ func (c *Client) Propose(ctx context.Context, target Target, candidate json.RawM
 	}, nil
 }
 
-// RequestID is one id per (policy, base revision, candidate), in UUID form.
-func RequestID(policyID, revisionID string, content any) string {
+// RequestID is one id per proposal request, in UUID form: the policy and its environment, the
+// base revision, the candidate and the rationale. Decionis replays a request id only for the same
+// request and refuses it with any other (409 POLICY_IDEMPOTENCY_CONFLICT), so every input that
+// can change between applies is part of the id. The rationale is trimmed, as Decionis trims it.
+func RequestID(target Target, revisionID string, content any, rationale string) string {
 	canonical, _ := json.Marshal(content) // map keys are sorted
 	contentHash := sha256.Sum256(canonical)
-	sum := sha256.Sum256([]byte(policyID + "\n" + revisionID + "\n" + hex.EncodeToString(contentHash[:])))
+	rationaleHash := sha256.Sum256([]byte(strings.TrimSpace(rationale)))
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		target.PolicyID,
+		revisionID,
+		hex.EncodeToString(contentHash[:]),
+		target.Environment,
+		hex.EncodeToString(rationaleHash[:]),
+	}, "\n")))
 	h := hex.EncodeToString(sum[:])
 	variant := "89ab"[int(sum[8]>>4)&0x3]
 	return fmt.Sprintf("%s-%s-5%s-%c%s-%s", h[0:8], h[8:12], h[13:16], variant, h[17:20], h[20:32])

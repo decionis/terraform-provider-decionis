@@ -226,3 +226,180 @@ func TestDataSourcesReadTheActiveRulesAndTheKeySet(t *testing.T) {
 		t.Fatalf("unexpected requests %v", paths)
 	}
 }
+
+// terraform destroy (and a replacement's destroy step) forgets the proposal: it calls nothing,
+// leaves the proposal in Decionis for a person to accept or reject, and says so.
+func TestDestroyingAProposalForgetsItAndCallsNothing(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	server := configured(t, fake)
+	typ := objectOf("id", "policy_id", "environment", "content", "rationale", "revision_id",
+		"request_id", "status", "candidate_digest", "workspace_url")
+	prior := map[string]tftypes.Value{}
+	for name := range typ.AttributeTypes {
+		prior[name] = tftypes.NewValue(tftypes.String, "recorded-"+name)
+	}
+	response, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     "decionis_policy_proposal",
+		PriorState:   dynamic(t, typ, prior),
+		PlannedState: dynamic(t, typ, nil),
+		Config:       dynamic(t, typ, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "destroy", response.Diagnostics)
+	state, err := response.NewState.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.IsNull() {
+		t.Fatalf("destroy kept state %v", state)
+	}
+	warned := false
+	for _, diagnostic := range response.Diagnostics {
+		warned = warned || (diagnostic.Severity == tfprotov6.DiagnosticSeverityWarning &&
+			strings.Contains(diagnostic.Summary, "stays in Decionis"))
+	}
+	if !warned {
+		t.Fatalf("destroy did not warn that the proposal stays: %v", response.Diagnostics)
+	}
+	if requests := fake.Requests(); len(requests) != 0 {
+		t.Fatalf("destroy called Decionis: %v", requests)
+	}
+}
+
+func proposalType() tftypes.Object {
+	return objectOf("id", "policy_id", "environment", "content", "rationale", "revision_id",
+		"request_id", "status", "candidate_digest", "workspace_url")
+}
+
+func proposalInputs(rationale string) map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"policy_id":   tftypes.NewValue(tftypes.String, "3f0c1a52-7b1e-4c8a-9d2f-6a5b4c3d2e10"),
+		"environment": tftypes.NewValue(tftypes.String, "sandbox"),
+		"content":     tftypes.NewValue(tftypes.String, `{"title":"Agent payments","encoded":null}`),
+		"rationale":   tftypes.NewValue(tftypes.String, rationale),
+	}
+}
+
+// withInputs fills every attribute that is not an input with computed.
+func withInputs(inputs map[string]tftypes.Value, computed tftypes.Value) map[string]tftypes.Value {
+	values := map[string]tftypes.Value{}
+	for name := range proposalType().AttributeTypes {
+		if input, ok := inputs[name]; ok {
+			values[name] = input
+		} else {
+			values[name] = computed
+		}
+	}
+	return values
+}
+
+func createProposal(t *testing.T, server tfprotov6.ProviderServer, rationale string) map[string]tftypes.Value {
+	t.Helper()
+	typ := proposalType()
+	inputs := proposalInputs(rationale)
+	response, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     "decionis_policy_proposal",
+		PriorState:   dynamic(t, typ, nil),
+		PlannedState: dynamic(t, typ, withInputs(inputs, tftypes.NewValue(tftypes.String, tftypes.UnknownValue))),
+		Config:       dynamic(t, typ, withInputs(inputs, tftypes.NewValue(tftypes.String, nil))),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "apply", response.Diagnostics)
+	return decode(t, typ, response.NewState)
+}
+
+func planProposal(t *testing.T, server tfprotov6.ProviderServer, prior map[string]tftypes.Value, rationale string) *tfprotov6.PlanResourceChangeResponse {
+	t.Helper()
+	typ := proposalType()
+	inputs := proposalInputs(rationale)
+	proposed := map[string]tftypes.Value{}
+	for name, value := range prior {
+		proposed[name] = value
+	}
+	for name, value := range inputs {
+		proposed[name] = value
+	}
+	response, err := server.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "decionis_policy_proposal",
+		PriorState:       dynamic(t, typ, prior),
+		ProposedNewState: dynamic(t, typ, proposed),
+		Config:           dynamic(t, typ, withInputs(inputs, tftypes.NewValue(tftypes.String, nil))),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "plan", response.Diagnostics)
+	return response
+}
+
+// A changed rationale alone plans a replacement, and the new proposal is a new request: Decionis
+// does not refuse it as a reused request id (409 POLICY_IDEMPOTENCY_CONFLICT).
+func TestARationaleOnlyChangeOpensANewProposal(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	server := configured(t, fake)
+	first := createProposal(t, server, "Raise the CFO threshold")
+
+	plan := planProposal(t, server, first, "Raise the CFO threshold for treasury")
+	replaces := false
+	for _, path := range plan.RequiresReplace {
+		replaces = replaces || path.String() == tftypes.NewAttributePath().WithAttributeName("rationale").String()
+	}
+	if !replaces {
+		t.Fatalf("a changed rationale must replace the proposal, got %v", plan.RequiresReplace)
+	}
+
+	second := createProposal(t, server, "Raise the CFO threshold for treasury")
+	if str(t, second["request_id"]) == str(t, first["request_id"]) || str(t, second["id"]) == str(t, first["id"]) {
+		t.Fatalf("expected a new request and proposal: %v then %v", first, second)
+	}
+}
+
+// A proposal already in state keeps its recorded attributes, whatever request id derivation it
+// was created with: an unchanged configuration plans no change and calls nothing.
+func TestAnUnchangedProposalPlansNoChange(t *testing.T) {
+	fake := fakedecionis.New()
+	defer fake.Close()
+	server := configured(t, fake)
+	typ := proposalType()
+	prior := withInputs(proposalInputs("Raise the CFO threshold"), tftypes.Value{})
+	for name, value := range map[string]string{
+		"id":               fakedecionis.ProposalID,
+		"revision_id":      fakedecionis.RevisionID,
+		"request_id":       "00000000-0000-5000-8000-000000000000", // as an earlier release derived it
+		"status":           "PROPOSED",
+		"candidate_digest": "sha256:ab",
+		"workspace_url":    "https://decionis.test/workspace?view=policies&policy=p",
+	} {
+		prior[name] = tftypes.NewValue(tftypes.String, value)
+	}
+
+	read, err := server.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
+		TypeName:     "decionis_policy_proposal",
+		CurrentState: dynamic(t, typ, prior),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, "read", read.Diagnostics)
+	refreshed := decode(t, typ, read.NewState)
+
+	plan := planProposal(t, server, refreshed, "Raise the CFO threshold")
+	if len(plan.RequiresReplace) != 0 {
+		t.Fatalf("an unchanged proposal must not be replaced: %v", plan.RequiresReplace)
+	}
+	planned := decode(t, typ, plan.PlannedState)
+	for name, value := range prior {
+		if !planned[name].Equal(value) {
+			t.Errorf("%s: planned %v, state %v", name, planned[name], value)
+		}
+	}
+	if requests := fake.Requests(); len(requests) != 0 {
+		t.Fatalf("refresh and plan called Decionis: %v", requests)
+	}
+}

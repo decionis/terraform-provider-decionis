@@ -1,5 +1,6 @@
 // Package fakedecionis is a loopback stand-in for the Decionis doors the provider calls, for
-// tests. It records every request and answers 404 to anything else.
+// tests. It records every request and answers 404 to anything else. Like Decionis, it replays a
+// propose request id only for the same request and refuses it with any other.
 package fakedecionis
 
 import (
@@ -7,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +39,13 @@ type Server struct {
 	mu       sync.Mutex
 	requests []Request
 	public   ed25519.PublicKey
+	// proposals holds each propose request id's request and answer, for replays.
+	proposals map[string]proposed
+}
+
+type proposed struct {
+	request string
+	answer  map[string]any
 }
 
 func New() *Server {
@@ -44,7 +53,7 @@ func New() *Server {
 	if err != nil {
 		panic(err)
 	}
-	s := &Server{public: public, Rules: []map[string]any{}}
+	s := &Server{public: public, Rules: []map[string]any{}, proposals: map[string]proposed{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.handle))
 	return s
 }
@@ -108,11 +117,29 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		case "read":
 			answer(200, map[string]any{"data": map[string]any{"context": context, "content": map[string]any{"encoded": nil}}})
 		case "propose":
-			answer(200, map[string]any{"data": map[string]any{
+			requestID, _ := call.Input["requestId"].(string)
+			request, _ := json.Marshal(call.Input) // map keys are sorted
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if earlier, ok := s.proposals[requestID]; ok {
+				if earlier.request != string(request) {
+					answer(409, map[string]any{"error": "POLICY_IDEMPOTENCY_CONFLICT"})
+					return
+				}
+				answer(200, earlier.answer)
+				return
+			}
+			id := ProposalID
+			if len(s.proposals) > 0 {
+				id = fmt.Sprintf("proposal-%d", len(s.proposals)+1)
+			}
+			data := map[string]any{"data": map[string]any{
 				"context":  context,
-				"proposal": map[string]any{"id": ProposalID, "candidateDigest": "sha256:ab"},
+				"proposal": map[string]any{"id": id, "candidateDigest": "sha256:ab"},
 				"status":   "PROPOSED",
-			}})
+			}}
+			s.proposals[requestID] = proposed{request: string(request), answer: data}
+			answer(200, data)
 		default:
 			answer(404, map[string]any{"error": "NOT_FOUND"})
 		}

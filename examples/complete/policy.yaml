@@ -1,0 +1,72 @@
+# A workspace policy kept as code (decionis.policy-code/1). `content` is the full candidate
+# revision; the decionis_policy_proposal resource in main.tf proposes it, and a person accepts
+# or rejects the proposal in the Decionis workspace.
+# The same file works with `decionis policy test`, `plan` and `propose` from the Decionis CLI.
+apiVersion: decionis.policy-code/1
+policy:
+  # The workspace policy this file changes, and its environment.
+  id: 00000000-0000-4000-8000-000000000001 # placeholder: your policy id
+  environment: sandbox
+rationale: Payments from agents follow the treasury limits.
+content:
+  schemaVersion: 1
+  title: Agent payments
+  domain: payments
+  purpose: Decide which payments an agent may send on its own.
+  businessUnit: Treasury
+  jurisdictions: []
+  classification: INTERNAL
+  impact: HIGH
+  effectiveFrom: null
+  effectiveTo: null
+  clauses:
+    - id: limits
+      text: Payments under 10,000 go ahead; 10,000 or more need the CFO; high-risk payments never run.
+      citationIds: []
+      ruleIds: [reject-high-risk, review-currency, escalate-large, approve-small]
+      disposition: ENCODED
+      justification: null
+  citations: []
+  sources: []
+  encoded:
+    format: decionis.protocol/v1
+    document:
+      rules:
+        - rule_id: reject-high-risk
+          name: REJECT-HIGH-RISK
+          decision_domain: "*"
+          when: { field: context.risk_band, operator: EQ, value: high }
+          then: { action: AUTO_REJECT }
+          enabled: true
+          priority: 300
+        - rule_id: review-currency
+          name: REVIEW-CURRENCY
+          decision_domain: "*"
+          when:
+            all:
+              - { field: context.agent_safe.action.parameters.currency, operator: EXISTS }
+              - field: context.agent_safe.action.parameters.currency
+                operator: NOT_IN
+                values: [USD, EUR]
+          then: { action: REQUIRE_REVIEW }
+          enabled: true
+          priority: 250
+        - rule_id: escalate-large
+          name: ESCALATE-LARGE
+          decision_domain: "*"
+          when: { field: amount, operator: GTE, value: 10000 }
+          then: { action: ESCALATE, assignee_role: CFO }
+          enabled: true
+          priority: 200
+        - rule_id: approve-small
+          name: APPROVE-SMALL
+          decision_domain: "*"
+          when: { field: amount, operator: LT, value: 10000 }
+          then: { action: AUTO_APPROVE }
+          enabled: true
+          priority: 100
+  base: null
+  inputSchema: null
+  referenceData: []
+  engineVersion: null
+  extensions: []
