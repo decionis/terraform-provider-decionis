@@ -1,0 +1,4 @@
+source: decionis/Decionis
+path: providers/terraform
+commit: 94f60ebdb3d41859c308e691ac494075a4e59300
+tree: 1d0556d7cd9bdb9f2549f9d8d9b1a9a9c54e52e7

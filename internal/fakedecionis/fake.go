@@ -10,13 +10,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 )
 
 const (
-	RevisionID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
-	ProposalID = "0f8fad5b-d9cb-469f-a165-70867728950e"
-	Kid        = "fake-1"
+	PolicyVersion = "payments-2026.12"
+	RevisionID    = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+	ProposalID    = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	Kid           = "fake-1"
 )
 
 // Request is one request the fake received.
@@ -34,16 +36,15 @@ type Server struct {
 	Rules    []map[string]any
 	mu       sync.Mutex
 	requests []Request
-	private  ed25519.PrivateKey
 	public   ed25519.PublicKey
 }
 
 func New() *Server {
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		panic(err)
 	}
-	s := &Server{public: public, private: private, Rules: []map[string]any{}}
+	s := &Server{public: public, Rules: []map[string]any{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.handle))
 	return s
 }
@@ -53,23 +54,6 @@ func (s *Server) Requests() []Request {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]Request(nil), s.requests...)
-}
-
-// SignedBundle is the current bundle, signed with the fake's key.
-func (s *Server) SignedBundle() string {
-	encode := func(value any) string {
-		raw, _ := json.Marshal(value)
-		return base64.RawURLEncoding.EncodeToString(raw)
-	}
-	header := encode(map[string]any{"alg": "EdDSA", "typ": "decionis-policy-bundle+jwt", "kid": Kid})
-	claims := encode(map[string]any{
-		"policy_version": "payments-2026.12",
-		"bundle_id":      "b1",
-		"core_abi":       3,
-		"bundle":         map[string]any{"bundle_id": "b1", "version": "payments-2026.12", "rules": s.Rules},
-	})
-	signature := ed25519.Sign(s.private, []byte(header+"."+claims))
-	return header + "." + claims + "." + base64.RawURLEncoding.EncodeToString(signature)
 }
 
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
@@ -93,12 +77,22 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(value)
 	}
 	switch {
-	case r.Method == http.MethodGet && r.URL.Path == "/v1/edge/policy-bundles/current":
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/edge/policy-bundles/current/rules":
 		if r.Header.Get("authorization") == "" {
-			answer(401, map[string]any{"error": "UNAUTHORIZED"})
+			answer(401, map[string]any{"error": "ORG_API_KEY_REQUIRED"})
 			return
 		}
-		answer(200, map[string]any{"signed_bundle": s.SignedBundle()})
+		if version := r.URL.Query().Get("policy_version"); version != "" && version != PolicyVersion {
+			answer(404, map[string]any{"error": "POLICY_BUNDLE_NOT_FOUND", "reason": "requested_policy_bundle_not_found"})
+			return
+		}
+		answer(200, map[string]any{
+			"bundle_id":      "b1",
+			"policy_version": PolicyVersion,
+			"bundle_digest":  "sha256:" + strings.Repeat("ab", 32),
+			"core_abi":       3,
+			"rules":          s.Rules,
+		})
 	case r.Method == http.MethodGet && r.URL.Path == "/.well-known/decionis-policy-bundle-jwks.json":
 		answer(200, map[string]any{"keys": []map[string]any{{
 			"kty": "OKP", "crv": "Ed25519", "kid": Kid, "x": base64.RawURLEncoding.EncodeToString(s.public),

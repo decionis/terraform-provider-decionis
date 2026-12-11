@@ -1,0 +1,59 @@
+name: Release
+
+# Builds and publishes a Terraform Registry release when a vX.Y.Z tag reaches
+# this repository. This file is kept in decionis/Decionis (providers/terraform)
+# and mirrored here by terraform-provider-mirror.yml, which also pushes the tag;
+# it runs only in decionis/terraform-provider-decionis.
+#
+# Needs, on this repository:
+#   GPG_PRIVATE_KEY   the ASCII-armored private key whose public key is on the
+#                     Terraform Registry (secret)
+#   PASSPHRASE        its passphrase (secret)
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  goreleaser:
+    name: GoReleaser
+    if: github.repository == 'decionis/terraform-provider-decionis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+            || { echo "::error::${GITHUB_REF_NAME} is not vX.Y.Z"; exit 1; }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Import the signing key
+        id: gpg
+        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.PASSPHRASE }}
+      - name: Release
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}

@@ -1,0 +1,66 @@
+# Release build for the Terraform Registry, after HashiCorp's
+# terraform-provider-scaffolding-framework. It runs in the public mirror
+# decionis/terraform-provider-decionis on a vX.Y.Z tag (.github/workflows/release.yml),
+# never in decionis/Decionis. The Registry needs, per release:
+#   - one zip per os/arch holding terraform-provider-decionis_vX.Y.Z
+#   - terraform-provider-decionis_X.Y.Z_SHA256SUMS and its detached GPG signature (.sig)
+#   - terraform-provider-decionis_X.Y.Z_manifest.json (terraform-registry-manifest.json)
+version: 2
+
+project_name: terraform-provider-decionis
+
+builds:
+  - env:
+      # A static binary: HCP Terraform and CI runners cannot install C libraries.
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -trimpath
+    ldflags:
+      - "-s -w -X main.version={{ .Version }}"
+    goos:
+      - freebsd
+      - windows
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - "386"
+      - arm
+      - arm64
+    ignore:
+      - goos: darwin
+        goarch: "386"
+    binary: "{{ .ProjectName }}_v{{ .Version }}"
+
+archives:
+  - formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
+  name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+
+signs:
+  - artifacts: checksum
+    args:
+      # Non-interactive: the key is imported by the release workflow, which sets
+      # GPG_FINGERPRINT.
+      - "--batch"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+
+release:
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
+
+changelog:
+  disable: true
